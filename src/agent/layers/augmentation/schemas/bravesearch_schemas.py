@@ -28,5 +28,5 @@ class WebSearchArguments(BaseModel):
 
 # Schema for validation
 TOOL_SCHEMAS: Dict[str, type[BaseModel]] = {
-    "brave_web_search": WebSearchArguments,
+    "brave_news_search": WebSearchArguments,
 }

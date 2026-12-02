@@ -180,7 +180,7 @@ class Firecrawl_MCP_Client():
             "Content-Type": "application/json",
             # "method": "tools/call"
         }
-
+        
         # 2. Re-verify payload structure
         payload_dict = {
             "jsonrpc": "2.0",
@@ -190,16 +190,29 @@ class Firecrawl_MCP_Client():
                 "arguments": {
                     "url": str(search_args['url']),
                     "formats": search_args['formats'],
-                    'jsonOptions': search_args['jsonOptions'],
+                    "onlyMainContent": search_args['onlyMainContent'],
+                    "excludeTags": search_args['excludeTags'],
+                    "includeTags": search_args['includeTags'],
                 }
             },
             "id": 2
         }
-
         web_scrape = await self.response(headers=headers_dict, payload=payload_dict)
-        print("\n--- Gathered Web Scraped Payload for vLLM Context ---")
+        print(f"--- Gathered Web Scraped Payload from {target_tool} ---")
 
-        return web_scrape
+        scraped = web_scrape.get('result',{}).get('content',{})[0].get('text',{})
+        lines = scraped.splitlines()
+        l_lines = [len(val) for val in lines]
+        longest_line = l_lines.index(max(l_lines))
+        
+        splits = lines[longest_line].split('\\n')
+        split_l_lines = [len(val) for val in splits]
+        longest_line = split_l_lines.index(max(split_l_lines))
+        split = splits[longest_line]
+        
+        web_subscrape = split
+
+        return web_subscrape
         
 async def main(config_dict: dict):
     client = Firecrawl_MCP_Client(tool_config=config_dict)

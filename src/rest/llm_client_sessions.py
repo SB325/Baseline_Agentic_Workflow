@@ -212,9 +212,8 @@ async def remove_session(session_data, request):
             detail=f"{str(e.__dict__)}"
         )
 
-# Run inference for client context defined by 'client_id'
 @clean_shutdown
-async def inference(session_data, request: Request):
+async def get_chat_history(session_data, request: Request):
     try:
         data = json.loads(session_data)
         client_id = data.get('client_id')
@@ -229,13 +228,48 @@ async def inference(session_data, request: Request):
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Session '{client_id}' does not exist."
             )
-        
         model = request.app.state.llm_sessions[client_id]
-        sig = inspect.signature(model.inference)
-        valid_params = sig.parameters.keys()
+        return model.history
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"{str(e)}"
+        )
+        
+# Run inference for client context defined by 'client_id'
+@clean_shutdown
+async def inference(session_data, request: Request):
+    try:
+        data = json.loads(session_data)
+        client_id = data.get('client_id')
+        if not client_id:
+            print("No Session ID found in request!")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"No Session ID found in request!"
+            )
+        client_exists = request.app.state.llm_sessions.get(client_id, None)
+        if not client_exists:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Session '{client_id}' does not exist."
+            )
+        
+        try:
+            model = request.app.state.llm_sessions[client_id]
+            sig = inspect.signature(model.inference)
+            valid_params = sig.parameters.keys()
+        except Exception as e:
+            print("Invalid signature in inference request.")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"{str(e)}"
+            )
+
         cleaned_args = {
             k: v for k, v in data.items() if k in valid_params and v is not None
         }
+
         result = await model.inference(
             **cleaned_args
         )
@@ -279,6 +313,7 @@ class delSessionModel(BaseModel):
 class inferenceSessionModel(BaseModel):
     client_id: str
     prompt_string: str
+    tools: list | None = None
     image_file: str | None = None
     max_tokens: int | None = None
 
@@ -306,6 +341,14 @@ async def inference_on_session(session_data: inferenceSessionModel, request: Req
     except Exception as e:
         print(f"Inference endpoint payload is invalid:\n{e}")
     return await inference(data, request) 
+
+@api.get("/api/get_chat_history")
+async def chat_history(session_data: delSessionModel, request: Request):
+    try:
+        data = session_data.model_dump_json()
+    except Exception as e:
+        print(f"Chat History endpoint payload is invalid:\n{e}")
+    return await get_chat_history(data, request)
 
 @api.get("/api/get_gpu_status")
 async def gpu_status():

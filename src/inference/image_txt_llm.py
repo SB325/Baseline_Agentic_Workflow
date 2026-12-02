@@ -33,6 +33,7 @@ import builtins
 builtins.PILImageResampling = Image.Resampling
 from typing import Optional, Dict, Any
 from pydantic import BaseModel, Field, ValidationError
+from .chat_template import QWEN_TOOL_CHAT_TEMPLATE
 
 load_dotenv()
 LLM_DIR = os.getenv("LLM_IMAGE_MODEL_NT_STORAGE")
@@ -102,6 +103,16 @@ class InferenceEngine:
                     trust_remote_code=True,
                     reasoning_parser=None,
                     max_model_len=8096,
+                    kv_offloading_size=16,
+                    kv_offloading_backend='native',
+                    kv_transfer_config={
+                        "kv_connector":"OffloadingConnector",
+                        "kv_role":"kv_both",
+                        "kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec","secondary_tiers":[
+                                {"type":"fs","root_dir":"/kv-offload"}
+                            ]
+                        }
+                    }
                 )
                 self.engine = AsyncLLMEngine.from_engine_args(engine_args)
                 self.tokenizer = self.engine.get_tokenizer()
@@ -170,6 +181,7 @@ class UserSession:
             return_tensors="pt",
             enable_thinking=False,
             tools=tools,
+            chat_template=QWEN_TOOL_CHAT_TEMPLATE,
             # continue_final_message=True, #  The model will continue this message rather than starting a new one
             # tools=[],  Each tool should be passed as a JSON Schema, giving the name, description and argument types for the tool.
         )
@@ -190,23 +202,30 @@ class UserSession:
         else:
             raise ValueError(f"Extension {extension} is not recognized.")
 
-    def query_memory(self, templated_prompt: str):
+    def query_memory(self, prompt: str, first_pass: bool, tools: list=None):
         """
         Input to memory harness, will make this an abstract method in the future
         """
-        self.history.append(templated_prompt)
-        return ''.join(self.history)
-
-    def append_memory(self, templated_response: str):
-        """
-        Input to memory harness, will make this an abstract method in the future
-        """
-        self.history.append(templated_response)
+        try:
+            # if first_pass:
+            self.history.append(prompt)
+            return self.apply_template(template_obj=self.history, tools=tools)
+            # print(f"FIRST_PASS: {self.history}")
+            # print(f"FIRST_PASS PROMPT: {prompt}")
+            # return ''.join(self.history)
+            # else:
+            #     self.history.append(prompt)
+            #     # print(f"NOT_FIRST_PASS: {self.history[1:]}")
+            #     # print(f"NOT_FIRST_PASS PROMPT: {prompt}")
+            #     return ''.join(self.history[1:])
+        except Exception as e:
+            raise 
 
     async def inference(self, 
             prompt_string: str,
+            tools_response: list[str] = None,
             image_path: str = None,
-            max_tokens: int = 256,
+            max_tokens: int = 1024,
             remember: bool = False,
             tools: list = None,
             top_p: float = 0.9,
@@ -218,38 +237,37 @@ class UserSession:
         max_tokens = 64 if max_tokens < 64 else max_tokens
         print(f"Max Tokens: {max_tokens}")
         
-        prompt = {"role": "user"}
-        if image_path:
-            prompt['content'] = [
-                {
-                    "type": "image", 
-                    "image": self.decode_image(image_path),
-                    "max_pixels": max_tokens * 32 * 32, # Increase for fine detail
-                    "min_pixels": 256 * 32 * 32,      # Minimum baseline
-                },
-                {
-                    "type": "text", 
-                    "text": prompt_string,
-                },
-            ]
+        prompt = []
+        if tools_response:
+            for tool_name in tools_response:
+                prompt.append({
+                    "role": "tool",
+                    "name": tool_name,
+                    "content": prompt_string,
+                    }
+                )
         else:
-            prompt['content'] = prompt_string
+            prompt.append(
+                {
+                    "role": "user",
+                    "content": prompt_string
+                }
+            )
 
+        # print(f"PROMPT0:{prompt}")
         # vLLM needs a unique ID for every single request
         # We combine client_id + a request hash to keep them distinct
         request_id = f"request-client-{self.client_id}-{uuid.uuid4().hex[:4]}"
+
+        try:
+            full_context = self.query_memory(
+                    prompt,
+                    tools=tools,
+                    first_pass=True,
+                )
+        except Exception as e:
+            raise 
         
-        if not len(self.history):
-            prompt_str = self.apply_template([ self.system_prompt, prompt ])
-        else:
-            prompt_str = self.apply_template([prompt])
-            
-        # prompt_str = turn_off_thinking(prompt_str)
-
-        # Appending history provides memory to the LLM, however this is the beginnning
-        #  of the memory management harness.
-
-        full_context = self.query_memory(prompt_str)
         sampling_params = SamplingParams(
             temperature=0.8, 
             max_tokens=max_tokens,
@@ -259,12 +277,12 @@ class UserSession:
             presence_penalty=0.1,  # Value > 0.0: Encourages the model to talk about new topics.
             frequency_penalty=0.1,  # Value > 0.0: Increases the penalty each time a token is repeated
         )
-
-        if verbose:
-            print(f"************\n{prompt_str}\n*****************")
+        print(f"************\n{full_context}\n*****************")
+        # if verbose:
+        #     print(f"************\n{full_context}\n*****************")
 
         results_generator = self.engine.generate(
-            prompt=full_context, 
+            prompt=full_context[0], 
             sampling_params=sampling_params, 
             request_id=request_id,
         )
@@ -287,12 +305,12 @@ class UserSession:
             print(f"Generated text:\n{result['output']}")
 
         # append response to context memory
-        if remember:
-            self.append_memory(
-                self.apply_template([prompt,
-                    {"role": "assistant", "content": result['output']}
-                ])
-            )
+        # if remember:
+        #     self.append_memory(
+        #         self.apply_template([prompt,
+        #             {"role": "assistant", "content": result['output']}
+        #         ])
+        #     )
         return result
 
 async def startup_engine():

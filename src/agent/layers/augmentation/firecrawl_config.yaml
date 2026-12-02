@@ -3,13 +3,13 @@ functions:
   # Scrape content from a single URL with advanced options.
   firecrawl_scrape:
     url:                          # Required
-    formats:
+    formats: ["markdown"]
     jsonOptions:
     queryOptions:
     screenshotOptions:
     parsers:
     pdfOptions:
-    onlyMainContent:
+    onlyMainContent: True
     includeTags:
     excludeTags:
     waitFor:

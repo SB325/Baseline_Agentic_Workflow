@@ -165,11 +165,27 @@ class LLM:
         except Exception as e:
             print(e)
 
+    async def get_chat_history(self, client_id: str):
+        try:
+            val = requests.get(
+                url_in = self.vllm_address + f'/api/get_chat_history',
+                params_dict = {
+                    'client_id': client_id, 
+                }
+            )
+            
+            results = val.json()
+            results['status'] = True
+            return {'status': results['status'], 'output': results}
+        except Exception as e:
+            print(f"Inference failed:\n{e}")
+
     async def inference(
             self,
             *,
             client_id,
             prompt_string,
+            tools_response=None,
             max_tokens=None,
             tools=None,
             top_p=None,
@@ -177,7 +193,8 @@ class LLM:
             repetition_penalty=None,
             presence_penalty=None,
             frequency_penalty=None,
-            remember=None
+            remember=None,
+            verbose=False,
         ):
         try:
             max_tokens = max_tokens or self.max_tokens
@@ -200,13 +217,16 @@ class LLM:
                 json_in = {
                     'client_id': client_id, 
                     'prompt_string': prompt_string,
+                    'tools_response': tools_response,
                     'max_tokens': max_tokens,
+                    'tools': tools,
                     'top_p': top_p,
                     'top_k': top_k,
                     'repetition_penalty': repetition_penalty,
                     'presence_penalty': presence_penalty,
                     'frequency_penalty': frequency_penalty,
-                    'remember': remember 
+                    'remember': remember,
+                    'verbose': verbose,
                     }
                 )
             
@@ -223,8 +243,6 @@ class LLM:
                 print(f"Inference POST request failed: {val.status_code}: {val.reason}")
                 return {'status': status_code, 'output': results['detail']}
             
-            print(f"Output: ")
-            print({results['data']['result']['output']} or "Empty")
             return {'status': results['status'], 'output': results['data']['result']['output']}
         except Exception as e:
             print(f"Inference failed:\n{e}")

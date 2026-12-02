@@ -8,7 +8,8 @@ import subprocess
 # Traces
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor
+# from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 # Metrics
 from opentelemetry import metrics
 from opentelemetry.sdk.metrics import MeterProvider
@@ -66,10 +67,12 @@ class otel_tracer():
             # Set the global tracer provider
             provider = TracerProvider(resource=self.resourceAttributes)
             # Configure the OTLP exporter
-            otlp_exporter = OTLPSpanExporter(endpoint=f"{get_otel_ip()}", insecure=True) 
+            otlp_exporter = OTLPSpanExporter(endpoint=f"{get_otel_ip()}", insecure=True)
             # Add a span processor to the provider
-            provider.add_span_processor(BatchSpanProcessor(otlp_exporter))
+            provider.add_span_processor(SimpleSpanProcessor(otlp_exporter))
             trace.set_tracer_provider(provider)
+            # Store provider reference for direct flush (bypasses global provider reset)
+            self.provider = provider
             # Acquire a tracer for use in your application
             self.tracer = trace.get_tracer(__name__)
         except Exception as e:
@@ -317,3 +320,11 @@ class OTelObservation:
 
     def log(self, level: str, msg: str):
         getattr(self.logger, level, self.logger.info)(msg)
+
+    def flush(self, timeout_millis: int = 5000):
+        """Force-export all buffered spans and shutdown the tracer provider."""
+        if hasattr(self.tracer, 'provider') and self.tracer.provider is not None:
+            self.tracer.provider.force_flush(timeout_millis=timeout_millis)
+            self.tracer.provider.shutdown()
+        else:
+            print("DEBUG flush: no provider found")

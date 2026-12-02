@@ -11,6 +11,8 @@ import anyio
 import json
 import os
 from ruamel.yaml import YAML
+import urllib
+from pydantic import ValidationError
 
 class AugmentationManager():
     def __init__(self, *, tool_config):
@@ -32,64 +34,75 @@ class AugmentationManager():
     def show_tools(self):
         return self.toolbox
 
-    def validate_llm_response(self, llm_response: str):
+    async def call_tools_for_llm_response(self, message: list):
         # takes llm response, checks it for a tool call, and if present, runs the tool and presents the MCP response
-        response_data = json.loads(llm_response.read())
+        # response_data = json.loads(llm_response.read())
 
-        choice = response_data["choices"][0]
-        message = choice["message"]
+        # choice = response_data["choices"][0]
+        # message = choice["message"]
         
         try:
-            if "tool_calls" in message and message["tool_calls"]:
-                full_results = {
-                    'brave_results': [],
-                    'firecrawl_results': [],
-                }
-                for tool_call in message["tool_calls"]:
-                    func_data = tool_call["function"]
-                    function_name = func_data["name"]
-                    raw_arguments_str = func_data["arguments"]
-                    
-                    print(f"[VLLM ATTEMPT] Model generated tool call: '{function_name}'")
-                    print(f"[VLLM PAYLOAD] Raw JSON String: {raw_arguments_str}")
-                    
-                    # Validate tool request object
-                    schema_cls = TOOL_SCHEMAS.get(function_name)
-                    if not schema_cls:
-                        print(f"[VALIDATION FAILED] Unknown tool name encountered: {function_name}")
-                        continue
+            full_results = {
+                'brave_results': [],
+                'firecrawl_results': [],
+            }
+            for tool_call in message:
+                func_data = tool_call["function"]
+                function_name = func_data["name"]
+                raw_arguments = func_data["arguments"]
 
-                    try:
-                        # Parse raw string JSON safely
-                        parsed_json = json.loads(raw_arguments_str)
-                        
-                        # Enforce argument json validation using Pydantic
-                        validated_arguments = schema_cls(**parsed_json)
-                        print("[VALIDATION PASSED] Tool call syntax and arguments conform fully to the JSON Schema!")
-                        
-                        brave_result = self.query(target_tool=function_name, search_args=parsed_json)
-                        
-                        # for each url in brave_results, scrape contents
-                        for result in brave_result:
-                            full_results['brave_results'].append(result)
-                            full_results['firecrawl_results'].append(
-                                self.firecrawl_client.query(
-                                    target_tool = "firecrawl_scrape",
-                                    search_args = {
-                                        "url": result['url'],
-                                        "headers": {
-                                            "Custom-Header-For-Target-Site": "value"
-                                        }
+                if self.brave_client.tool_config.get(function_name,{}).get('count',None):
+                    raw_arguments['count'] = self.brave_client.tool_config[function_name]['count']
+
+                print(f"[VLLM ATTEMPT] Model generated tool call: '{function_name}'")
+                print(f"[VLLM PAYLOAD] Raw JSON String: {raw_arguments}")
+                
+                # Validate tool request object
+                schema_cls = TOOL_SCHEMAS.get(function_name)
+                
+                if not schema_cls:
+                    print(f"[VALIDATION FAILED] Unknown tool name encountered: {function_name}")
+                    continue
+
+                try:
+                    # Parse raw string JSON safely
+                    # parsed_json = json.loads(raw_arguments)
+                    parsed_json = raw_arguments
+                    # Enforce argument json validation using Pydantic
+                    validated_arguments = schema_cls(**parsed_json)
+                    print("[VALIDATION PASSED] Tool call syntax and arguments conform fully to the JSON Schema!")
+        
+                    brave_result = await self.query(target_tool=function_name, search_args=parsed_json)
+                    
+                    records = [
+                        json.loads(line)
+                        for line in brave_result.splitlines()
+                        if line.strip()
+                    ]
+                    
+                    # for each url in brave_results, scrape contents
+                    for result in records:
+                        full_results['brave_results'].append(result)
+                        full_results['firecrawl_results'].append(
+                            await self.firecrawl_client.query(
+                                target_tool = "firecrawl_scrape",
+                                search_args = {
+                                    "url": result['url'],
+                                    "formats": ['summary'],
+                                    "onlyMainContent": True,
+                                    "excludeTags": ["nav", "footer", "aside", "script", "style", "form", "iframe"],
+                                    "includeTags": ["article", "main"],
+                                    "headers": {
+                                        "Custom-Header-For-Target-Site": "value"
                                     }
-                                )
+                                }
                             )
-                        
-                    except json.JSONDecodeError as e:
-                        print(f"[VALIDATION FAILED] Invalid JSON structure returned by vLLM.\n{e}")
-                    except ValidationError as e:
-                        print(f"[VALIDATION FAILED] Parameter data type mismatches or missing required keys:\n{e}")
-            else:
-                print(f"[ASSISTANT DIRECT RESPONSE]: {message['content']}")
+                        )
+
+                except json.JSONDecodeError as e:
+                    print(f"[VALIDATION FAILED] Invalid JSON structure returned by vLLM.\n{e}")
+                except ValidationError as e:
+                    print(f"[VALIDATION FAILED] Parameter data type mismatches or missing required keys:\n{e}")
         
         except urllib.error.URLError as e:
             print(f"Connection to local vLLM instance failed: {e.reason}")
@@ -98,7 +111,7 @@ class AugmentationManager():
 
     async def query(self, target_tool: str, search_args: dict):
         raw_web_context = await self.brave_client.execute_search(target_tool, search_args)
-        print("\n--- Gathered Search Payload for vLLM Context ---")
+        print("--- Gathered Search Payload for vLLM Context ---")
         # print(raw_web_context[:300] + "...") # Preview output snippet
 
         # Parse url fields and get clean markdown of content from firecrawl API
