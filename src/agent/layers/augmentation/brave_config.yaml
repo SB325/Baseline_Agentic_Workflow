@@ -9,7 +9,7 @@ base_fields: &base
   query:            # [Required] The main search query to look up on the web.
   # country:          # Search query country, where the results come from. Formatted as 2 character country code.
   # search_lang:      # The search language preference. The 2 or more character language code for which the search results are provided.
-  count: 1           # The number of results to return.
+  count: 2           # The number of results to return.
   spellcheck:       # Whether to spellcheck the provided query.
 
 image_search_fields: &image_fields

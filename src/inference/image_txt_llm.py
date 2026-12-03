@@ -15,7 +15,7 @@ import json
 from dotenv import load_dotenv
 from PIL import Image
 from pdf2image import convert_from_path
-from transformers import AutoTokenizer, AutoProcessor
+from transformers import AutoTokenizer #, AutoProcessor
 import pdb
 import logging
 from vllm import SamplingParams
@@ -38,10 +38,27 @@ from .chat_template import QWEN_TOOL_CHAT_TEMPLATE
 load_dotenv()
 LLM_DIR = os.getenv("LLM_IMAGE_MODEL_NT_STORAGE")
 vllm_service_name = os.getenv("VLLM_SERVICE_NAME")
+
 indocker = bool(os.getenv("INDOCKER"))
 logging.getLogger("vllm").setLevel(logging.ERROR)
 
 requests = requests_util(rate_limit = 1)
+
+kv_offload_dir = os.environ.get("VLLM_KV_OFFLOAD_DIR", "/kv_cache")
+# kv_transfer_config = KVTransferConfig(
+#     kv_connector="OffloadingConnector",
+#     kv_role="kv_both",
+#     kv_connector_extra_config={
+#         "spec_name": "TieringOffloadingSpec",
+#         "cpu_bytes_to_use": 8 * 1024**3,  # 8 GiB CPU primary tier
+#         "secondary_tiers": [
+#             {
+#                 "type": "fs",
+#                 "root_dir": kv_offload_dir,
+#             }
+#         ],
+#     },
+# )
 
 # Web Search Tool call argument model
 class WebSearchArguments(BaseModel):
@@ -99,7 +116,7 @@ class InferenceEngine:
             if self.engine is None:
                 engine_args = AsyncEngineArgs(
                     model=LLM_DIR,
-                    gpu_memory_utilization=0.8,
+                    gpu_memory_utilization=0.9,
                     trust_remote_code=True,
                     reasoning_parser=None,
                     max_model_len=8096,
@@ -108,19 +125,36 @@ class InferenceEngine:
                     kv_transfer_config={
                         "kv_connector":"OffloadingConnector",
                         "kv_role":"kv_both",
-                        "kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec","secondary_tiers":[
-                                {"type":"fs","root_dir":"/kv-offload"}
+                        "kv_connector_extra_config":{
+                            "spec_name":"TieringOffloadingSpec",
+                            "cpu_bytes_to_use": 8 * 1024**3,  # 8 GiB CPU primary tier
+                            "secondary_tiers":[
+                                {
+                                    "type":"fs",
+                                    "root_dir": kv_offload_dir
+                                }
                             ]
                         }
                     }
                 )
                 self.engine = AsyncLLMEngine.from_engine_args(engine_args)
                 self.tokenizer = self.engine.get_tokenizer()
-                self.processor = AutoProcessor.from_pretrained(
-                    LLM_DIR, 
-                    trust_remote_code=True,
-                    use_fast=False
-                )
+                # try:
+                #     self.processor = AutoProcessor.from_pretrained(
+                #         LLM_DIR,
+                #         trust_remote_code=True,
+                #     )
+                # except Exception as exc:  # noqa: BLE001
+                #     # Some processor configs (e.g. video backends) may not be
+                #     # available in this container. The processor is not used by
+                #     # inference, so degrade gracefully rather than crash startup.
+                #     logging.warning(
+                #         "Failed to load AutoProcessor from %s: %s. "
+                #         "Continuing with processor=None.",
+                #         LLM_DIR,
+                #         exc,
+                #     )
+                self.processor = None
         return {
                 'engine': self.engine, 
                 'tokenizer': self.tokenizer,
@@ -161,6 +195,7 @@ class UserSession:
             "role": "system", 
             "content": system_prompt,
         }
+        self.history.append(self.system_prompt)
 
     @classmethod
     async def create(cls, client_id: str, system_prompt: str):

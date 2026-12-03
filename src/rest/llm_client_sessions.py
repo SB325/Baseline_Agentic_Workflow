@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 from functools import wraps
 from pydantic import BaseModel, Field
+from prometheus_client import make_asgi_app
 import signal
 from io import BytesIO
 from dotenv import load_dotenv
@@ -127,6 +128,9 @@ api = FastAPI(
     lifespan=session_lifespan,
     root_path=os.getenv("ROOT_VLLM_PROXY_PREFIX", "vllm")
 )
+
+metrics_app = make_asgi_app()
+api.mount("/metrics", metrics_app)
 
 @api.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):

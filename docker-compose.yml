@@ -7,6 +7,7 @@ services:
     mem_limit: "32gb"
     environment:
       - PYTHONHASHSEED=0
+      - VLLM_KV_OFFLOAD_DIR=/kv_cache
     build:
       context: ./src
       args:
@@ -22,7 +23,7 @@ services:
     volumes:
         # - ./logs:/root/logs
         - ${LLM_STORAGE_ROOT}Qwen/Qwen2.5-VL-3B-Instruct/1:${LLM_STORAGE_ROOT}Qwen/Qwen2.5-VL-3B-Instruct/1
-        - ${VLLM_CACHE_OFFLOAD_STORAGE}:/kv-offload
+        - ${VLLM_CACHE_OFFLOAD_STORAGE}:/kv_cache
     ports:
       - "${VLLM_PORT}:${VLLM_PORT}"
     deploy:
@@ -37,4 +38,10 @@ services:
     profiles:
       - llm
       - agenttools
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:${VLLM_PORT}/api/status || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 60s
     container_name: vllm

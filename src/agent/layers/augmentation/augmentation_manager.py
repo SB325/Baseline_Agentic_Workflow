@@ -8,6 +8,7 @@ from bravesearch_mcp_client import BraveMCPClient
 from schemas.bravesearch_schemas import TOOL_SCHEMAS
 from firecrawl_mcp_client import Firecrawl_MCP_Client
 import anyio
+import asyncio
 import json
 import os
 from ruamel.yaml import YAML
@@ -80,24 +81,30 @@ class AugmentationManager():
                         if line.strip()
                     ]
                     
-                    # for each url in brave_results, scrape contents
-                    for result in records:
-                        full_results['brave_results'].append(result)
-                        full_results['firecrawl_results'].append(
-                            await self.firecrawl_client.query(
-                                target_tool = "firecrawl_scrape",
-                                search_args = {
-                                    "url": result['url'],
-                                    "formats": ['summary'],
-                                    "onlyMainContent": True,
-                                    "excludeTags": ["nav", "footer", "aside", "script", "style", "form", "iframe"],
-                                    "includeTags": ["article", "main"],
-                                    "headers": {
-                                        "Custom-Header-For-Target-Site": "value"
-                                    }
+                    # for each url in brave_results, scrape contents concurrently
+                    async def scrape_one(result):
+                        return await self.firecrawl_client.query(
+                            target_tool="firecrawl_scrape",
+                            search_args={
+                                "url": result['url'],
+                                "formats": ['summary'],
+                                "onlyMainContent": True,
+                                "excludeTags": ["nav", "footer", "aside", "script", "style", "form", "iframe"],
+                                "includeTags": ["article", "main"],
+                                "headers": {
+                                    "Custom-Header-For-Target-Site": "value"
                                 }
-                            )
+                            }
                         )
+
+                    firecrawl_scrapes = await asyncio.gather(
+                        *[scrape_one(result) for result in records],
+                        return_exceptions=True
+                    )
+
+                    for result, scrape_result in zip(records, firecrawl_scrapes):
+                        full_results['brave_results'].append(result)
+                        full_results['firecrawl_results'].append(scrape_result)
 
                 except json.JSONDecodeError as e:
                     print(f"[VALIDATION FAILED] Invalid JSON structure returned by vLLM.\n{e}")
