@@ -1,4 +1,12 @@
+############
+#  If the vllm docker container is running, running this 
+# file as __main__ will be an attempt to run a 2nd inference 
+# server, which will fail since there is only enough VRAM for 
+# one.
+############
+    
 import os, sys
+import socket
 sys.path.append(os.path.join(os.path.dirname(__file__), '../'))
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 # Disable vllm's custom logging configuration
@@ -33,32 +41,51 @@ import builtins
 builtins.PILImageResampling = Image.Resampling
 from typing import Optional, Dict, Any
 from pydantic import BaseModel, Field, ValidationError
-from .chat_template import QWEN_TOOL_CHAT_TEMPLATE
+from chat_template import QWEN_TOOL_CHAT_TEMPLATE
+from opentelemetry import metrics
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.metrics import Observation
+from agent.layers.observation.otel import get_otel_ip
 
 load_dotenv()
 LLM_DIR = os.getenv("LLM_IMAGE_MODEL_NT_STORAGE")
 vllm_service_name = os.getenv("VLLM_SERVICE_NAME")
-
+vllm_port = os.getenv("VLLM_PORT")
+otelcol_ip = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
 indocker = bool(os.getenv("INDOCKER"))
+
+
+def _otel_endpoint_reachable(endpoint: str, timeout: float = 2.0) -> bool:
+    """Return True if the OTLP collector endpoint accepts connections.
+
+    When running inside Docker (INDOCKER set), assume the compose-network
+    endpoint (e.g. otelcol:4317 via get_otel_ip) is reachable and skip the
+    TCP probe. On the host, probe the TCP port so we skip export instead of
+    spamming StatusCode.UNAVAILABLE retry errors when the collector is not
+    running.
+    """
+    if indocker:
+        return True
+    try:
+        no_scheme = endpoint.split("://", 1)[-1]
+        if ":" in no_scheme:
+            host, port = no_scheme.rsplit(":", 1)
+        else:
+            host, port = no_scheme, "4317"
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
 logging.getLogger("vllm").setLevel(logging.ERROR)
 
 requests = requests_util(rate_limit = 1)
 
 kv_offload_dir = os.environ.get("VLLM_KV_OFFLOAD_DIR", "/kv_cache")
-# kv_transfer_config = KVTransferConfig(
-#     kv_connector="OffloadingConnector",
-#     kv_role="kv_both",
-#     kv_connector_extra_config={
-#         "spec_name": "TieringOffloadingSpec",
-#         "cpu_bytes_to_use": 8 * 1024**3,  # 8 GiB CPU primary tier
-#         "secondary_tiers": [
-#             {
-#                 "type": "fs",
-#                 "root_dir": kv_offload_dir,
-#             }
-#         ],
-#     },
-# )
 
 # Web Search Tool call argument model
 class WebSearchArguments(BaseModel):
@@ -116,17 +143,17 @@ class InferenceEngine:
             if self.engine is None:
                 engine_args = AsyncEngineArgs(
                     model=LLM_DIR,
-                    gpu_memory_utilization=0.9,
+                    gpu_memory_utilization=0.8,
                     trust_remote_code=True,
                     reasoning_parser=None,
-                    max_model_len=8096,
+                    max_model_len=128,
                     kv_offloading_size=16,
                     kv_offloading_backend='native',
                     kv_transfer_config={
                         "kv_connector":"OffloadingConnector",
                         "kv_role":"kv_both",
                         "kv_connector_extra_config":{
-                            "spec_name":"TieringOffloadingSpec",
+                            "spec_name":"CPUOffloadingSpec",
                             "cpu_bytes_to_use": 8 * 1024**3,  # 8 GiB CPU primary tier
                             "secondary_tiers":[
                                 {
@@ -139,30 +166,205 @@ class InferenceEngine:
                 )
                 self.engine = AsyncLLMEngine.from_engine_args(engine_args)
                 self.tokenizer = self.engine.get_tokenizer()
-                # try:
-                #     self.processor = AutoProcessor.from_pretrained(
-                #         LLM_DIR,
-                #         trust_remote_code=True,
-                #     )
-                # except Exception as exc:  # noqa: BLE001
-                #     # Some processor configs (e.g. video backends) may not be
-                #     # available in this container. The processor is not used by
-                #     # inference, so degrade gracefully rather than crash startup.
-                #     logging.warning(
-                #         "Failed to load AutoProcessor from %s: %s. "
-                #         "Continuing with processor=None.",
-                #         LLM_DIR,
-                #         exc,
-                #     )
                 self.processor = None
+
+                # --- OpenTelemetry KV-cache metrics pipeline ---
+                try:
+                    # Resolve the OTLP endpoint: inside Docker use the
+                    # get_otel_ip() docker-network address; on the host use the
+                    # published localhost port (otelcol publishes 4317).
+                    otlp_endpoint = (
+                        get_otel_ip() if not indocker else otelcol_ip
+                    )
+
+                    # Only export metrics when the collector is actually
+                    # reachable. On the host without a running collector, skip
+                    # setup to avoid spamming StatusCode.UNAVAILABLE retry
+                    # errors instead of failing silently once.
+                    if not _otel_endpoint_reachable(otlp_endpoint):
+                        logging.info(
+                            "Skipping OpenTelemetry KV metrics export: OTLP "
+                            "endpoint %s is not reachable (collector not "
+                            "running or not on this network).",
+                            otlp_endpoint,
+                        )
+                        self._latest_scheduler_stats = None
+                        self._metrics_task = None
+                    else:
+                        kv_interval = float(
+                            os.getenv("KV_METRICS_INTERVAL_SECONDS", "5")
+                        )
+
+                        resource = Resource(attributes={"service.name": "vllm"})
+                        reader = PeriodicExportingMetricReader(
+                            exporter=OTLPMetricExporter(
+                                endpoint=otlp_endpoint, insecure=True
+                            ),
+                            export_interval_millis=int(kv_interval * 1000),
+                        )
+                        meter_provider = MeterProvider(
+                            resource=resource, metric_readers=[reader]
+                        )
+                        metrics.set_meter_provider(meter_provider)
+                        meter = metrics.get_meter("vllm.kv")
+
+                        # Shared state populated by the scheduler-stats cache hook
+                        self._latest_scheduler_stats = None
+                        self._cumulative_offload_bytes = {}
+                        self._cumulative_offload_time = {}
+
+                        # Observable gauges (read from latest scheduler stats on export)
+                        meter.create_observable_gauge(
+                            name="vllm.kv_cache.usage",
+                            unit="1",
+                            description="GPU KV cache usage fraction (0.0-1.0)",
+                            callbacks=[self._kv_cache_usage_callback],
+                        )
+                        meter.create_observable_gauge(
+                            name="vllm.kv_cache.num_running_reqs",
+                            unit="1",
+                            description="Number of running requests",
+                            callbacks=[self._kv_num_running_reqs_callback],
+                        )
+                        meter.create_observable_gauge(
+                            name="vllm.kv_cache.num_waiting_reqs",
+                            unit="1",
+                            description="Number of waiting requests",
+                            callbacks=[self._kv_num_waiting_reqs_callback],
+                        )
+
+                        # Counters for offload transfer throughput (recorded by bg task)
+                        self._kv_offload_bytes = meter.create_counter(
+                            name="vllm.kv_offload.bytes",
+                            unit="By",
+                            description="Number of bytes transferred per KV offload tier-pair",
+                        )
+                        self._kv_offload_time = meter.create_counter(
+                            name="vllm.kv_offload.time",
+                            unit="s",
+                            description="Total time spent on KV offload transfers",
+                        )
+
+                        # Monkeypatch output_processor.update_scheduler_stats to cache
+                        # the latest SchedulerStats on every engine iteration.
+                        orig_update = (
+                            self.engine.output_processor.update_scheduler_stats
+                        )
+
+                        def _cache_scheduler_stats(scheduler_stats):
+                            self._latest_scheduler_stats = scheduler_stats
+                            return orig_update(scheduler_stats)
+
+                        self.engine.output_processor.update_scheduler_stats = (
+                            _cache_scheduler_stats
+                        )
+
+                        # Background task: record offload counters periodically
+                        self._metrics_task = asyncio.create_task(
+                            self._record_kv_metrics_loop(interval=kv_interval)
+                        )
+                except Exception as exc:
+                    logging.warning(
+                        "Failed to set up OpenTelemetry KV metrics pipeline: %s. "
+                        "KV metrics will not be exported.",
+                        exc,
+                    )
+                    self._latest_scheduler_stats = None
+                    self._metrics_task = None
         return {
-                'engine': self.engine, 
+                'engine': self.engine,
                 'tokenizer': self.tokenizer,
                 'processor': self.processor,
             }
 
+    # ------------------------------------------------------------------
+    # OpenTelemetry KV-cache metric callbacks (observable gauges)
+    # ------------------------------------------------------------------
+    def _kv_cache_usage_callback(self, options):
+        if self._latest_scheduler_stats is not None:
+            yield Observation(
+                self._latest_scheduler_stats.kv_cache_usage
+            )
+
+    def _kv_num_running_reqs_callback(self, options):
+        if self._latest_scheduler_stats is not None:
+            yield Observation(
+                self._latest_scheduler_stats.num_running_reqs
+            )
+
+    def _kv_num_waiting_reqs_callback(self, options):
+        if self._latest_scheduler_stats is not None:
+            yield Observation(
+                self._latest_scheduler_stats.num_waiting_reqs
+            )
+
+    # ------------------------------------------------------------------
+    # Background task: record KV offload transfer counters periodically
+    # ------------------------------------------------------------------
+    async def _record_kv_metrics_loop(self, interval: float):
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                stats = self._latest_scheduler_stats
+                if stats is None or not stats.kv_connector_stats:
+                    continue
+
+                connector_stats = stats.kv_connector_stats
+                if not isinstance(connector_stats, dict):
+                    continue
+
+                for transfer_type, ops_list in connector_stats.items():
+                    if not isinstance(ops_list, (list, tuple)):
+                        continue
+
+                    total_bytes = 0
+                    total_time = 0.0
+                    for op in ops_list:
+                        if hasattr(op, "op_size"):
+                            total_bytes += op.op_size
+                            total_time += op.op_time
+                        elif isinstance(op, dict):
+                            total_bytes += op.get("op_size", 0)
+                            total_time += op.get("op_time", 0.0)
+
+                    if total_bytes == 0 and total_time == 0.0:
+                        continue
+
+                    prev_bytes = self._cumulative_offload_bytes.get(
+                        transfer_type, 0
+                    )
+                    prev_time = self._cumulative_offload_time.get(
+                        transfer_type, 0.0
+                    )
+
+                    delta_bytes = total_bytes - prev_bytes
+                    delta_time = total_time - prev_time
+
+                    self._cumulative_offload_bytes[transfer_type] = total_bytes
+                    self._cumulative_offload_time[transfer_type] = total_time
+
+                    if delta_bytes > 0:
+                        self._kv_offload_bytes.add(
+                            delta_bytes, {"transfer_type": transfer_type}
+                        )
+                    if delta_time > 0:
+                        self._kv_offload_time.add(
+                            delta_time, {"transfer_type": transfer_type}
+                        )
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:  # noqa: BLE001
+                logging.warning(
+                    "KV metrics recording error: %s", exc
+                )
+
     async def __del__(self):
         """Call this to free up GPU memory gracefully."""
+        # Cancel the KV metrics background task if running
+        metrics_task = getattr(self, "_metrics_task", None)
+        if metrics_task is not None and not metrics_task.done():
+            metrics_task.cancel()
+
         if self.engine:
             if hasattr(self.engine, "shutdown"):
                 self.engine.shutdown()
@@ -175,6 +377,7 @@ class InferenceEngine:
             print("vLLM Engine shut down gracefully.")
             
             self.engine = None
+
             if dist.is_initialized():
                 dist.destroy_process_group()
 
@@ -237,22 +440,13 @@ class UserSession:
         else:
             raise ValueError(f"Extension {extension} is not recognized.")
 
-    def query_memory(self, prompt: str, first_pass: bool, tools: list=None):
+    def query_memory(self, prompt: str, tools: list=None):
         """
         Input to memory harness, will make this an abstract method in the future
         """
         try:
-            # if first_pass:
             self.history.append(prompt)
             return self.apply_template(template_obj=self.history, tools=tools)
-            # print(f"FIRST_PASS: {self.history}")
-            # print(f"FIRST_PASS PROMPT: {prompt}")
-            # return ''.join(self.history)
-            # else:
-            #     self.history.append(prompt)
-            #     # print(f"NOT_FIRST_PASS: {self.history[1:]}")
-            #     # print(f"NOT_FIRST_PASS PROMPT: {prompt}")
-            #     return ''.join(self.history[1:])
         except Exception as e:
             raise 
 
@@ -289,7 +483,6 @@ class UserSession:
                 }
             )
 
-        # print(f"PROMPT0:{prompt}")
         # vLLM needs a unique ID for every single request
         # We combine client_id + a request hash to keep them distinct
         request_id = f"request-client-{self.client_id}-{uuid.uuid4().hex[:4]}"
@@ -298,7 +491,6 @@ class UserSession:
             full_context = self.query_memory(
                     prompt,
                     tools=tools,
-                    first_pass=True,
                 )
         except Exception as e:
             raise 
@@ -312,9 +504,6 @@ class UserSession:
             presence_penalty=0.1,  # Value > 0.0: Encourages the model to talk about new topics.
             frequency_penalty=0.1,  # Value > 0.0: Increases the penalty each time a token is repeated
         )
-        print(f"************\n{full_context}\n*****************")
-        # if verbose:
-        #     print(f"************\n{full_context}\n*****************")
 
         results_generator = self.engine.generate(
             prompt=full_context[0], 
@@ -339,13 +528,6 @@ class UserSession:
             print(f"Status:\n{result['status']}")
             print(f"Generated text:\n{result['output']}")
 
-        # append response to context memory
-        # if remember:
-        #     self.append_memory(
-        #         self.apply_template([prompt,
-        #             {"role": "assistant", "content": result['output']}
-        #         ])
-        #     )
         return result
 
 async def startup_engine():
@@ -374,6 +556,13 @@ async def main(
         system_prompt = "You are a concise assistant. Provide direct, information-dense answers only.",
         client_id = "",
         use_api = False,
+        top_p = 0.9,
+        top_k = 20,
+        repetition_penalty=None,
+        presence_penalty=None,
+        frequency_penalty=None,
+        remember=None,
+        verbose=False,
     ):
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
@@ -388,24 +577,21 @@ async def main(
     ip = ""
     if use_api:
         
-        if not indocker:
-            ip = "localhost"
-        else:
-            import subprocess
-            # Use list format without shell=True to avoid shell interpretation issues
-            # The format string with curly braces is passed directly to docker
-            result = subprocess.run(
-                [
-                    "docker", "inspect",
-                    "--format={{.NetworkSettings.Networks.homeserver.IPAddress}}",
-                    vllm_service_name
-                ],
-                capture_output=True,
-                text=True
-            )
-            ip = result.stdout.strip()
+        import subprocess
+        # Use list format without shell=True to avoid shell interpretation issues
+        # The format string with curly braces is passed directly to docker
+        result = subprocess.run(
+            [
+                "docker", "inspect",
+                "--format={{.NetworkSettings.Networks.homeserver.IPAddress}}",
+                vllm_service_name
+            ],
+            capture_output=True,
+            text=True
+        )
+        ip = result.stdout.strip()
             
-        endpoint = f'http://{ip}:8000'
+        endpoint = f'http://{ip}:{vllm_port}'
 
     if image_file:
         if not Path(image_file).is_file():
@@ -415,11 +601,11 @@ async def main(
     if use_api:
         response = requests.post(
             url_in = f"{endpoint}/api/create_session", 
-            data_in = json.dumps({
+            json_in = {
                     'client_id': client_id,
                     'system_prompt': system_prompt
-            }), 
-            headers_in = {'Content-Type': 'application/json'}
+            }, 
+            # headers_in = {'Content-Type': 'application/json'}
         )
         if not response.ok:
             print(f"Failed to create chat session: [{response.status_code}] - {response.json()}")
@@ -451,46 +637,48 @@ async def main(
         if use_api:
             response = requests.post(
                 url_in = f"{endpoint}/api/inference_on_session", 
-                data_in = json.dumps({
+                json_in = {
                     'client_id': client_id,
-                    'prompt_str': prompt_str,
-                    'image_file': image_file,
+                    'prompt_string': prompt_str,
                     'max_tokens': max_tokens,
-                }),
-                headers_in = {'Content-Type': 'application/json'}
+                },
+                # headers_in = {'Content-Type': 'application/json'}
             )
-            
+
             if not response.ok:
                 print(f"Failed to perform inference for chat session {client_id}: [{response.status_code}] - {response.json}")
                 return None
-            result = response['data']['result']
+
+            results = response.json()
+            result = results['data']['result'].get('output',{})
             print(result)
         else:      
             result = await ocrAI.inference(
                 image_path=image_file, 
-                prompt_string=prompt_str_,
-                max_tokens=int(max_tokens) or self.config.get('max_tokens', None),
-                top_p=top_p or self.config.get('top_p', None),
-                top_k=top_k or self.config.get('top_k', None),
-                repetition_penalty=repetition_penalty or self.config.get('repetition_penalty', None),
-                presence_penalty=presence_penalty or self.config.get('presence_penalty', None),
-                frequency_penalty=frequency_penalty or self.config.get('frequency_penalty', None),
-                remember=conversate or self.config.get('remember', None),
+                prompt_string=prompt_str,
+                max_tokens=int(max_tokens),
+                top_p=top_p, 
+                top_k=top_k,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
+                remember=conversate,
                 tools=tools,
                 verbose=False,
             )
-            prompt_str = input("Your reply: (or press Enter to quit):\n") 
-            if not prompt_str:
-                await shutdown("Manual Exit")
-                break
+            print(result)
+        prompt_str = input("Your reply: (or press Enter to quit):\n") 
+        if not prompt_str:
+            await shutdown("Manual Exit")
+            break
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--prompt", required=True, help="Text prompt for LLM")
-    parser.add_argument("-session", "--session_id", required=True, help="Session Identifier.")
+    parser.add_argument("-session", "--session", required=True, help="Session Identifier.")
     parser.add_argument("-s", "--system_prompt", help="System prompt for LLM session.")
     parser.add_argument("-i", "--image_path", help="Path for image to transcribe")
-    parser.add_argument("-t", "--max_tokens", help="Max tokens for LLM to respond with", type=int, default=8000)
+    parser.add_argument("-t", "--max_tokens", help="Max tokens for LLM to respond with", type=int, default=vllm_port)
     parser.add_argument("-c", "--conversate", action='store_true', help="Conversational interraction (remember history)")
     parser.add_argument("-api", "--use_api", action='store_true', help="Run inference through running vLLM API.")
 
@@ -503,6 +691,6 @@ if __name__ == "__main__":
             conversate = args.conversate,
             system_prompt = args.system_prompt,
             use_api = args.use_api,
-            client_id = args.session_id,
+            client_id = args.session,
         )
     )

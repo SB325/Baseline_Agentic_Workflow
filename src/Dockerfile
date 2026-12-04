@@ -27,6 +27,7 @@ COPY . /app
 # Expose port
 # EXPOSE 8001
 ARG VLLM_PORT
+ENV INDOCKER=true
 
 # Set environment variables
 ENV PYTHONPATH=/app

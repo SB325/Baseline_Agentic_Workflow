@@ -35,14 +35,15 @@ def run(
         system_prompt=system_prompt, 
         user_prompt=user_prompt)
         )
+    # pdb.set_trace()
     print(result)
 
     # Flush and shutdown the OpenTelemetry tracer provider so buffered spans
     # are exported before the process exits (BatchSpanProcessor is async).
-    try:
-        agent.observation.flush()
-    except Exception:
-        pass
+    # try:
+    #     agent.observation.flush()
+    # except Exception:
+    #     pass
 
 if __name__ == "__main__":
     app()
