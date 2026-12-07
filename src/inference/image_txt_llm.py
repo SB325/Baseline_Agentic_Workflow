@@ -41,7 +41,7 @@ import builtins
 builtins.PILImageResampling = Image.Resampling
 from typing import Optional, Dict, Any
 from pydantic import BaseModel, Field, ValidationError
-from chat_template import QWEN_TOOL_CHAT_TEMPLATE
+from inference.chat_template import QWEN_TOOL_CHAT_TEMPLATE
 from opentelemetry import metrics
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
@@ -112,14 +112,7 @@ def get_vram_status(verbose: bool = False):
     return msg
  
 def turn_off_thinking(prompt):
-    template = prompt.replace(
-        "\n<think>\n\n</think>\n\n", 
-        ""
-    ).replace(
-        "<|im_end|>",
-        "/no_think<|im_end|>", 
-    )
-        
+    template = prompt.replace("\n}\n\n", "")
     return template
 
 def pil_to_base64(image):
@@ -146,7 +139,7 @@ class InferenceEngine:
                     gpu_memory_utilization=0.8,
                     trust_remote_code=True,
                     reasoning_parser=None,
-                    max_model_len=128,
+                    max_model_len=1024,
                     kv_offloading_size=16,
                     kv_offloading_backend='native',
                     kv_transfer_config={
@@ -445,7 +438,9 @@ class UserSession:
         Input to memory harness, will make this an abstract method in the future
         """
         try:
-            self.history.append(prompt)
+            # prompt is a list of message dicts; extend keeps history flat so
+            # apply_chat_template receives a well-formed conversation.
+            self.history.extend(prompt)
             return self.apply_template(template_obj=self.history, tools=tools)
         except Exception as e:
             raise 
@@ -506,7 +501,7 @@ class UserSession:
         )
 
         results_generator = self.engine.generate(
-            prompt=full_context[0], 
+            prompt=full_context,
             sampling_params=sampling_params, 
             request_id=request_id,
         )
@@ -590,7 +585,8 @@ async def main(
             text=True
         )
         ip = result.stdout.strip()
-            
+        if ip == 'invalid IP':
+            use_api = False
         endpoint = f'http://{ip}:{vllm_port}'
 
     if image_file:
@@ -666,6 +662,7 @@ async def main(
                 tools=tools,
                 verbose=False,
             )
+            result = results['data']['result'].get('output',{})
             print(result)
         prompt_str = input("Your reply: (or press Enter to quit):\n") 
         if not prompt_str:

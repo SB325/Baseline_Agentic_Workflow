@@ -11,7 +11,6 @@ import pdb
 
 app = typer.Typer(help="Agentic Baseline CLI")
 
-
 @app.command()
 def run(
     system_prompt: str = typer.Option(..., help="System prompt for the agent"),

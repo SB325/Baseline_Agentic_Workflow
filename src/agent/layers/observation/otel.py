@@ -38,23 +38,27 @@ load_dotenv(override=True)
 in_docker = os.getenv("INDOCKER")
 # service_name = os.getenv("OTEL_SERVICE_NAME")
 otelcol_service_name = os.getenv("OTEL_SERVICE_NAME")
+otel_service_port = os.getenv("OTEL_SERVICE_PORT")
 
 def get_otel_ip():
 
     # Run a command and capture its stdout and stderr
-    ip = subprocess.run(
-        [
-            "docker",
-            "inspect",
-            "-f",
-            "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
-            otelcol_service_name,
-        ],
-        capture_output=True,  # Capture stdout and stderr
-        text=True,           # Decode output as text (UTF-8 by default)
-        check=True           # Raise CalledProcessError if the command returns a non-zero exit code
-    ).stdout.strip() #('\n', '')
-    return f'{ip}:4317'
+    if in_docker:
+        ip = f"{otelcol_service_name}"
+    else:
+        ip = subprocess.run(
+            [
+                "docker",
+                "inspect",
+                "-f",
+                "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+                otelcol_service_name,
+            ],
+            capture_output=True,  # Capture stdout and stderr
+            text=True,           # Decode output as text (UTF-8 by default)
+            check=True           # Raise CalledProcessError if the command returns a non-zero exit code
+        ).stdout.strip() #('\n', '')
+    return f'{ip}:{otel_service_port}'
 
 class otel_tracer():
     def __init__(self, service_name: str = 'default'):

@@ -1,4 +1,5 @@
 # Dockerfile builds vllm server only
 **/.venv
 **/__pycache__
-/agent
+agent/*
+!agent/layers/observation
