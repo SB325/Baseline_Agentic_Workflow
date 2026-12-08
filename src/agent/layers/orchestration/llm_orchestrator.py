@@ -17,15 +17,40 @@ load_dotenv()
 LLM_DIR = os.getenv("LLM_IMAGE_MODEL_NT_STORAGE")
 vllm_service_name = os.getenv("VLLM_SERVICE_NAME")
 vllm_port = os.getenv("VLLM_PORT")
+litellm_proxy_dns = os.getenv("LITELLM_PROXY_DNS", "http://litellm")
+litellm_port = os.getenv("LITELLM_PORT", "4000")
 
 in_docker = bool(os.getenv("INDOCKER", None))
 
 requests = requests_util(rate_limit = 1)
 
+try:
+    import litellm
+    from litellm import completion as litellm_completion
+except Exception as _e:
+    litellm = None
+    litellm_completion = None
+
+try:
+    import boto3
+except Exception as _e:
+    boto3 = None
+
+
 class LLM:
-    def __init__(self, *, llm_config: dict):
+    def __init__(self, *, llm_config: dict, provider: str = "local",
+                 litellm_proxy_url: str = None,
+                 bedrock_model_id: str = None,
+                 aws_region: str = None):
         try:
             self.configs = llm_config
+
+            self.provider = provider or os.getenv("LLM_PROVIDER", "local")
+            self.use_bedrock = (self.provider == "bedrock")
+
+            self.litellm_proxy_url = litellm_proxy_url or f"{litellm_proxy_dns}:{litellm_port}"
+            self.bedrock_model_id = bedrock_model_id or os.getenv("BEDROCK_MODEL_ID", "anthropic.claude-3-sonnet-20240229-v1:0")
+            self.aws_region = aws_region or os.getenv("AWS_REGION", "us-east-1")
 
             self.vllm_address = self.configs.get('connection',{}).get('vllm_address', self.get_vllm_ip())
             self.client_id = self.configs.get('connection',{}).get('client_id', None)
@@ -97,20 +122,85 @@ class LLM:
         except Exception as e:
             print(f"Failed to get vram_status:\n{e}")
 
+    async def _litellm_inference(self, client_id: str, prompt_string: str,
+                                 system_prompt: str = None,
+                                 max_tokens: int = None,
+                                 top_p: float = None,
+                                 top_k: int = None,
+                                 temperature: float = None,
+                                 **kwargs) -> dict:
+        """Route inference through LiteLLM proxy (Option A). LiteLLM fronts
+        vLLM for the 'local' provider and Bedrock for the 'bedrock' provider."""
+        if litellm_completion is None:
+            return {'status': False, 'output': "litellm is not installed"}
+
+        try:
+            messages = []
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
+            messages.append({"role": "user", "content": prompt_string})
+
+            if self.use_bedrock:
+                model = f"bedrock/{self.bedrock_model_id}"
+                response = litellm_completion(
+                    model=model,
+                    messages=messages,
+                    max_tokens=max_tokens or self.max_tokens,
+                    temperature=temperature,
+                    top_p=top_p or self.top_p,
+                )
+            else:
+                model = "vllm"
+                response = litellm_completion(
+                    model=model,
+                    api_base=self.litellm_proxy_url,
+                    messages=messages,
+                    max_tokens=max_tokens or self.max_tokens,
+                    top_p=top_p or self.top_p,
+                )
+
+            output = ""
+            if response and getattr(response, 'choices', None):
+                output = response.choices[0].message.content or ""
+            return {'status': True, 'output': output}
+        except Exception as e:
+            print(f"LiteLLM inference failed: {e}")
+            return {'status': False, 'output': str(e)}
+
     async def create_session(
             self,
             client_id: str = None,
             system_prompt: str = None,
         ):
         try:
-            status = False
-            if not self.check_vllm_availability:
-                return {'status': status, 'output': "VLLM server Unavailable!"}
-
             assert client_id or self.client_id, "There must be a client_id"
             client_id = client_id or self.client_id
             assert system_prompt or self.system_prompt, "There must be a system prompt"
             system_prompt = system_prompt or self.system_prompt
+
+            if self.use_bedrock:
+                # Bedrock is stateless; create a no-op session record.
+                result = await self._litellm_inference(
+                    client_id=client_id,
+                    prompt_string="",
+                    system_prompt=system_prompt,
+                )
+                return {'status': result.get('status', True), 'output': 'bedrock session ready'}
+
+            # Local path: prefer LiteLLM proxy -> vLLM, fall back to direct vLLM REST.
+            try:
+                result = await self._litellm_inference(
+                    client_id=client_id,
+                    prompt_string="",
+                    system_prompt=system_prompt,
+                )
+                if result.get('status'):
+                    return {'status': True, 'output': 'session created via litellm'}
+            except Exception as _e:
+                print(f"LiteLLM create_session fallback to vLLM REST: {_e}")
+
+            if not self.check_vllm_availability:
+                return {'status': False, 'output': "VLLM server Unavailable!"}
 
             val = requests.post(
                 url_in = self.vllm_address + f'/api/create_session',
@@ -135,11 +225,14 @@ class LLM:
             client_id: str = None,
         ):
         try:
-            status = False
-            if not self.check_vllm_availability:
-                return {'status': status, 'output': "VLLM server Unavailable!"}
+            if self.use_bedrock:
+                # Bedrock is stateless; nothing to delete.
+                return {'status': True}
 
             assert client_id, "There must be a client_id"
+
+            if not self.check_vllm_availability:
+                return {'status': False, 'output': "VLLM server Unavailable!"}
 
             val = requests.post(
                 url_in = self.vllm_address + f'/api/delete_session',
@@ -205,9 +298,32 @@ class LLM:
             frequency_penalty = frequency_penalty or self.frequency_penalty
             remember = remember or self.remember
 
-            status = False
+            if self.use_bedrock:
+                result = await self._litellm_inference(
+                    client_id=client_id,
+                    prompt_string=prompt_string,
+                    system_prompt=self.system_prompt,
+                    max_tokens=max_tokens,
+                    top_p=top_p,
+                )
+                return result
+
+            # Local path: prefer LiteLLM proxy -> vLLM, fall back to direct vLLM REST.
+            try:
+                result = await self._litellm_inference(
+                    client_id=client_id,
+                    prompt_string=prompt_string,
+                    system_prompt=self.system_prompt,
+                    max_tokens=max_tokens,
+                    top_p=top_p,
+                )
+                if result.get('status'):
+                    return result
+            except Exception as _e:
+                print(f"LiteLLM inference fallback to vLLM REST: {_e}")
+
             if not self.check_vllm_availability:
-                return {'status': status, 'output': "VLLM server Unavailable!"}
+                return {'status': False, 'output': "VLLM server Unavailable!"}
 
             assert client_id, "There must be a client_id"
             assert prompt_string, "There must be a prompt_str"
