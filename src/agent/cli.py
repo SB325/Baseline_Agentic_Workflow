@@ -2,20 +2,16 @@
 CLI entrypoint and REST API for the Agentic Baseline.
 
 REST API (uvicorn agent.cli:app):
-  GET    /health
+  GET    /agent/health
   GET    /config
-  GET    /system-prompt     POST /system-prompt  {system_prompt}
-  GET    /user-prompt       POST /user-prompt    {user_prompt}
-  GET    /session-id        POST /session-id     {session_id}
-  GET    /provider          POST /provider       {provider: "local"|"bedrock"}
-  POST   /run               {system_prompt?, user_prompt?, session_id?, provider?, max_tokens?}
+  POST   /run               {system_prompt, user_prompt, session_id, provider?, max_tokens?}
 
 CLI (typer):
   python -m agent.cli run --system-prompt "..." --user-prompt "..."
 """
 import asyncio
 import os
-from typing import Optional, Any, Dict
+from typing import Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
@@ -24,7 +20,7 @@ import typer
 import uvicorn
 
 from agent.wiring import build_agent_from_config
-from agent.load_folder_yamls import load_folder_yamls, prune_to_matching_key
+from agent.load_folder_yamls import load_folder_yamls
 
 load_dotenv()
 
@@ -35,36 +31,25 @@ litellm_port = os.getenv("LITELLM_PORT", "4000")
 # ---------------------------------------------------------------------------
 api = FastAPI(title="Agentic Baseline", version="0.1.0")
 
-# Request-scoped / default state
-_state: Dict[str, Any] = {
-    "system_prompt": os.getenv("SYSTEM_PROMPT", "You are a helpful assistant."),
-    "user_prompt": os.getenv("USER_PROMPT", ""),
-    "session_id": os.getenv("SESSION_ID", "default"),
-    "provider": os.getenv("LLM_PROVIDER", "local"),
-}
-
 
 # ── Request / response models ──────────────────────────────────────────────
 
 class PromptPayload(BaseModel):
-    system_prompt: Optional[str] = None
-    user_prompt: Optional[str] = None
-    session_id: Optional[str] = None
-    provider: Optional[str] = None
+    system_prompt: str
+    user_prompt: str
+    session_id: str
+    provider: Optional[str] = "local"
     max_tokens: Optional[int] = None
-
-
-class StringPayload(BaseModel):
-    value: str
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────────
 
-@api.get("/health")
+@api.get("/agent/health")
 async def health():
-    provider = _state["provider"]
+    provider = os.getenv("LLM_PROVIDER", "local")
     info = {
         "status": "healthy",
+        "service": "agentic-baseline",
         "provider": provider,
     }
     if provider == "local":
@@ -92,60 +77,9 @@ async def config():
     return JSONResponse(status_code=200, content=agent_config)
 
 
-@api.get("/system-prompt")
-async def get_system_prompt():
-    return {"system_prompt": _state["system_prompt"]}
-
-
-@api.post("/system-prompt")
-async def set_system_prompt(payload: StringPayload):
-    _state["system_prompt"] = payload.value
-    return {"system_prompt": _state["system_prompt"]}
-
-
-@api.get("/user-prompt")
-async def get_user_prompt():
-    return {"user_prompt": _state["user_prompt"]}
-
-
-@api.post("/user-prompt")
-async def set_user_prompt(payload: StringPayload):
-    _state["user_prompt"] = payload.value
-    return {"user_prompt": _state["user_prompt"]}
-
-
-@api.get("/session-id")
-async def get_session_id():
-    return {"session_id": _state["session_id"]}
-
-
-@api.post("/session-id")
-async def set_session_id(payload: StringPayload):
-    _state["session_id"] = payload.value
-    return {"session_id": _state["session_id"]}
-
-
-@api.get("/provider")
-async def get_provider():
-    return {"provider": _state["provider"]}
-
-
-@api.post("/provider")
-async def set_provider(payload: StringPayload):
-    provider = payload.value
-    if provider not in ("local", "bedrock"):
-        raise HTTPException(status_code=400, detail="provider must be 'local' or 'bedrock'")
-    _state["provider"] = provider
-    return {"provider": _state["provider"]}
-
-
 @api.post("/run")
 async def run_agent(payload: PromptPayload):
-    system_prompt = payload.system_prompt or _state["system_prompt"]
-    user_prompt = payload.user_prompt or _state["user_prompt"]
-    session_id = payload.session_id or _state["session_id"]
-    provider = payload.provider or _state["provider"]
-
+    provider = payload.provider or "local"
     if provider not in ("local", "bedrock"):
         raise HTTPException(status_code=400, detail="provider must be 'local' or 'bedrock'")
 
@@ -164,15 +98,15 @@ async def run_agent(payload: PromptPayload):
     agent = build_agent_from_config(
         agent_config,
         provider=provider,
-        litellm_proxy_url = f"{litellm_proxy_dns}:{litellm_port}",
+        litellm_proxy_url=f"{litellm_proxy_dns}:{litellm_port}",
         bedrock_model_id=os.getenv("BEDROCK_MODEL_ID", "anthropic.claude-3-sonnet-20240229-v1:0"),
         aws_region=os.getenv("AWS_REGION", "us-east-1"),
     )
 
     result = await agent.run(
-        session_id=session_id,
-        system_prompt=system_prompt,
-        user_prompt=user_prompt,
+        session_id=payload.session_id,
+        system_prompt=payload.system_prompt,
+        user_prompt=payload.user_prompt,
         max_tokens=payload.max_tokens,
     )
 
@@ -180,7 +114,7 @@ async def run_agent(payload: PromptPayload):
         status_code=200,
         content={
             "output": result,
-            "session_id": session_id,
+            "session_id": payload.session_id,
             "provider": provider,
         },
     )
@@ -225,7 +159,7 @@ def run(
 
 
 # ---------------------------------------------------------------------------
-# Entrypoint: uvicorn by default; `python -m agent.cli run ...` uses typer
+# Entrypoint
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     import sys
