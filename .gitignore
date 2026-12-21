@@ -3,3 +3,11 @@ __pycache__/
 logs/
 **/.venv
 **/.env
+
+# Terraform
+terraform.tfvars
+terraform.tfvars.*
+*.tfstate
+*.tfstate.backup
+.terraform/
+*.tfplan

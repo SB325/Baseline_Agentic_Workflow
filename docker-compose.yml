@@ -63,3 +63,20 @@ services:
     profiles:
       - llm
     container_name: litellm
+
+  bedrock-cost-collector:
+    build:
+      context: ./collector
+    env_file:
+      - ./src/.env
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otelcol:4317
+      - AWS_REGION=${AWS_REGION}
+      - COLLECTOR_INTERVAL_SECONDS=300
+      - BEDROCK_MODEL_ID=${BEDROCK_MODEL_ID}
+    networks:
+      - homeserver
+    profiles:
+      - telemetry
+      - agenttools
+    restart: unless-stopped
