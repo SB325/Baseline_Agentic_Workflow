@@ -72,11 +72,17 @@ services:
     environment:
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://otelcol:4317
       - AWS_REGION=${AWS_REGION}
-      - COLLECTOR_INTERVAL_SECONDS=300
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - COLLECTOR_INTERVAL_SECONDS=600
       - BEDROCK_MODEL_ID=${BEDROCK_MODEL_ID}
+      - PYTHONUNBUFFERED=1
     networks:
       - homeserver
     profiles:
       - telemetry
       - agenttools
-    restart: unless-stopped
+    depends_on: 
+      - otelcol
+    restart: on-failure
+    container_name: bedrock_cost_collector
