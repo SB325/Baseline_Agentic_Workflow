@@ -45,3 +45,21 @@ resource "aws_budgets_budget" "bedrock_monthly" {
 output "sns_topic_arn" {
   value = aws_sns_topic.bedrock_alerts.arn
 }
+
+resource "aws_cloudwatch_metric_alarm" "estimated_charges" {
+  provider             = aws.useast1
+  alarm_name           = "agentic-baseline-estimated-charges"
+  comparison_operator  = "GreaterThanThreshold"
+  evaluation_periods   = 1
+  metric_name          = "EstimatedCharges"
+  namespace            = "AWS/Billing"
+  period               = 21600
+  statistic            = "Maximum"
+  threshold            = var.estimated_charges_threshold_usd
+  treat_missing_data   = "notBreaching"
+  alarm_actions        = [aws_sns_topic.bedrock_alerts.arn]
+
+  dimensions = {
+    Currency = "USD"
+  }
+}

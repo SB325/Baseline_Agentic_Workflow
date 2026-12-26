@@ -8,5 +8,6 @@ terraform {
 }
 
 provider "aws" {
+  alias  = "useast1"
   region = var.aws_region
 }
